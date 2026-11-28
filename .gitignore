@@ -1,0 +1,31 @@
+# Secrets & local environment config (never commit!)
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.crt
+*.p12
+
+# Persistent runtime data & database backups
+db-data/
+moodledata/
+config/
+backups/
+*.sql
+*.sql.gz
+*.dump
+
+# Custom/third-party plugins placed locally
+plugins/*
+!plugins/README.txt
+
+# Locks, logs, temp & OS artifacts
+.update.lock/
+*.bak
+*.log
+*.tmp
+__pycache__/
+*.py[cod]
+.DS_Store
+Thumbs.db

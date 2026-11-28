@@ -1,0 +1,97 @@
+services:
+  db:
+    image: ${MARIADB_IMAGE:-mariadb:lts}
+    container_name: moodle-db
+    restart: unless-stopped
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --innodb-buffer-pool-size=256M
+    environment:
+      - MARIADB_AUTO_UPGRADE=1
+      - MARIADB_DATABASE=${MOODLE_DB_NAME:-moodle}
+      - MARIADB_USER=${MOODLE_DB_USER:-moodle}
+      - MARIADB_PASSWORD=${MOODLE_DB_PASS:?Set MOODLE_DB_PASS in .env}
+      - MARIADB_ROOT_PASSWORD=${MOODLE_DB_ROOT_PASS:?Set MOODLE_DB_ROOT_PASS in .env}
+      - TZ=${TZ:-Asia/Kuala_Lumpur}
+    volumes:
+      - ./db-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  moodle:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        PHP_VERSION: ${PHP_VERSION:-8.4}
+        MOODLE_VERSION: ${MOODLE_VERSION:-v5.3.1}
+    image: custom-moodle:${MOODLE_VERSION:-v5.3.1}
+    container_name: moodle-app
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "${MOODLE_PORT:-8088}:80"
+    environment:
+      - TZ=${TZ:-Asia/Kuala_Lumpur}
+      - MOODLE_VERSION=${MOODLE_VERSION:-v5.3.1}
+      - MOODLE_WWWROOT=${MOODLE_WWWROOT:-http://localhost:8088}
+      - MOODLE_LANG=${MOODLE_LANG:-en}
+      - MOODLE_FULLNAME=${MOODLE_FULLNAME:-My Moodle Site}
+      - MOODLE_SHORTNAME=${MOODLE_SHORTNAME:-Moodle}
+      - MOODLE_ADMIN_USER=${MOODLE_ADMIN_USER:-admin}
+      - MOODLE_ADMIN_PASS=${MOODLE_ADMIN_PASS:-}
+      - MOODLE_ADMIN_EMAIL=${MOODLE_ADMIN_EMAIL:-admin@example.com}
+      - MOODLE_DB_HOST=db
+      - MOODLE_DB_PORT=3306
+      - MOODLE_DB_NAME=${MOODLE_DB_NAME:-moodle}
+      - MOODLE_DB_USER=${MOODLE_DB_USER:-moodle}
+      - MOODLE_DB_PASS=${MOODLE_DB_PASS:?Set MOODLE_DB_PASS in .env}
+      - MOODLE_REVERSE_PROXY=${MOODLE_REVERSE_PROXY:-false}
+      - MOODLE_SSL_PROXY=${MOODLE_SSL_PROXY:-false}
+    volumes:
+      - ./moodledata:/var/www/moodledata
+      - ./config:/var/www/config
+      - ./plugins:/opt/custom-plugins:ro
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  moodle-cron:
+    image: custom-moodle:${MOODLE_VERSION:-v5.3.1}
+    container_name: moodle-cron
+    restart: unless-stopped
+    depends_on:
+      moodle:
+        condition: service_started
+    environment:
+      - TZ=${TZ:-Asia/Kuala_Lumpur}
+      - MOODLE_CRON_MODE=true
+      - MOODLE_CRON_INTERVAL=60
+      - MOODLE_DB_HOST=db
+      - MOODLE_DB_PORT=3306
+      - MOODLE_DB_NAME=${MOODLE_DB_NAME:-moodle}
+      - MOODLE_DB_USER=${MOODLE_DB_USER:-moodle}
+      - MOODLE_DB_PASS=${MOODLE_DB_PASS:?Set MOODLE_DB_PASS in .env}
+    volumes:
+      - ./moodledata:/var/www/moodledata
+      - ./config:/var/www/config
+      - ./plugins:/opt/custom-plugins:ro
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
