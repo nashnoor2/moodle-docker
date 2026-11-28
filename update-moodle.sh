@@ -80,6 +80,7 @@ trap cleanup EXIT
 
 CURRENT_VERSION=$(get_env_val "MOODLE_VERSION")
 CURRENT_IMAGE=$(get_env_val "MOODLE_IMAGE" "ghcr.io/nashnoor2/moodle-docker")
+CURRENT_IMAGE_TAG=$(get_env_val "MOODLE_IMAGE_TAG" "")
 CURRENT_PHP=$(get_env_val "PHP_VERSION" "8.4")
 CURRENT_MARIADB_IMAGE=$(get_env_val "MARIADB_IMAGE" "mariadb:lts")
 DB_NAME=$(get_env_val "MOODLE_DB_NAME" "moodle")
@@ -185,7 +186,7 @@ fi
 IMAGE_READY=false
 if [ "$FORCE_BUILD" != "true" ]; then
     echo "Checking prebuilt image ${CURRENT_IMAGE}:${TARGET_VERSION}..."
-    if MOODLE_IMAGE="$CURRENT_IMAGE" MOODLE_VERSION="$TARGET_VERSION" docker compose pull moodle; then
+    if MOODLE_IMAGE="$CURRENT_IMAGE" MOODLE_IMAGE_TAG="$TARGET_VERSION" MOODLE_VERSION="$TARGET_VERSION" docker compose pull moodle; then
         IMAGE_READY=true
     else
         echo "Prebuilt image not yet in registry; falling back to local Docker build..."
@@ -195,6 +196,7 @@ fi
 if [ "$IMAGE_READY" != "true" ]; then
     echo "Building ${CURRENT_IMAGE}:${TARGET_VERSION} on php:${RESOLVED_PHP_VERSION}-apache..."
     MOODLE_IMAGE="$CURRENT_IMAGE" \
+    MOODLE_IMAGE_TAG="$TARGET_VERSION" \
     MOODLE_VERSION="$TARGET_VERSION" \
     PHP_VERSION="$RESOLVED_PHP_VERSION" \
     docker compose build --pull \
@@ -208,9 +210,12 @@ upsert_env_val "MOODLE_IMAGE" "$CURRENT_IMAGE"
 upsert_env_val "MOODLE_VERSION" "$TARGET_VERSION"
 upsert_env_val "PHP_VERSION" "$RESOLVED_PHP_VERSION"
 upsert_env_val "MARIADB_IMAGE" "$RESOLVED_MARIADB_IMAGE"
+if [ -n "$CURRENT_IMAGE_TAG" ] && [[ "$CURRENT_IMAGE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    upsert_env_val "MOODLE_IMAGE_TAG" "$TARGET_VERSION"
+fi
 
 echo "Deploying ${CURRENT_IMAGE}:${TARGET_VERSION}..."
-docker compose up -d
+MOODLE_IMAGE_TAG="$TARGET_VERSION" docker compose up -d
 
 echo "Waiting for Moodle container startup & CLI health checks..."
 READY=false
