@@ -1,0 +1,391 @@
+name: Build & Publish Auto-Updating Moodle Image
+
+on:
+  schedule:
+    # Check upstream Moodle releases every 6 hours (jittered off :00)
+    - cron: '17 */6 * * *'
+  push:
+    branches: [main]
+    paths:
+      - 'Dockerfile'
+      - 'compose.yaml'
+      - 'docker-entrypoint.sh'
+      - 'conf/**'
+      - 'scripts/**'
+      - 'update-moodle.sh'
+      - '.github/workflows/moodle-ci-cd.yml'
+  workflow_dispatch:
+    inputs:
+      moodle_version:
+        description: 'Optional Moodle tag (e.g. v5.3.2). Leave empty for latest stable.'
+        required: false
+        default: ''
+      force_rebuild:
+        description: 'Rebuild and republish even if this tag already exists in GHCR'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: moodle-ci-cd-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: ${{ !contains(github.event.head_commit.message, '[skip ci]') }}
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.plan.outputs.should_build }}
+      target_tag: ${{ steps.plan.outputs.target_tag }}
+      major_minor: ${{ steps.plan.outputs.major_minor }}
+      is_latest: ${{ steps.plan.outputs.is_latest }}
+      php_version: ${{ steps.plan.outputs.php_version }}
+      min_mariadb: ${{ steps.plan.outputs.min_mariadb }}
+      requires_moodle: ${{ steps.plan.outputs.requires_moodle }}
+      has_public_dir: ${{ steps.plan.outputs.has_public_dir }}
+      extensions: ${{ steps.plan.outputs.extensions }}
+      repo_sync_needed: ${{ steps.plan.outputs.repo_sync_needed }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check upstream Moodle release & resolve requirements
+        id: plan
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.moodle_version || '' }}
+          FORCE_REBUILD: ${{ inputs.force_rebuild || false }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          # Fetch latest stable vX.Y.Z tag from moodle/moodle
+          LATEST_TAG=$(curl -fsSL \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            "https://api.github.com/repos/moodle/moodle/tags?per_page=30" \
+            | grep -oE '"name": "v[0-9]+\.[0-9]+\.[0-9]+"' \
+            | head -n 1 \
+            | cut -d'"' -f4)
+
+          if [ -z "$LATEST_TAG" ]; then
+            echo "ERROR: Could not determine latest upstream Moodle release."
+            exit 1
+          fi
+
+          if [ -n "$INPUT_TAG" ]; then
+            TARGET_TAG="$INPUT_TAG"
+          else
+            TARGET_TAG="$LATEST_TAG"
+          fi
+
+          if ! curl -fsSI "https://github.com/moodle/moodle/archive/refs/tags/${TARGET_TAG}.tar.gz" >/dev/null; then
+            echo "ERROR: Moodle release tag '${TARGET_TAG}' not found on GitHub."
+            exit 1
+          fi
+
+          IS_LATEST="false"
+          if [ "$TARGET_TAG" = "$LATEST_TAG" ]; then
+            IS_LATEST="true"
+          fi
+
+          MAJOR_MINOR=$(echo "$TARGET_TAG" | sed -E 's/^v([0-9]+\.[0-9]+).*/\1/')
+          CUR_MOODLE=$(grep -E '^ARG MOODLE_VERSION=' Dockerfile | head -n1 | cut -d'=' -f2)
+          CUR_PHP=$(grep -E '^ARG PHP_VERSION=' Dockerfile | head -n1 | cut -d'=' -f2)
+
+          RESOLVED_FILE="${RUNNER_TEMP}/resolved-reqs.env"
+          python3 scripts/resolve-requirements.py \
+            --target-tag "$TARGET_TAG" \
+            --current-php "$CUR_PHP" \
+            --current-mariadb-image "mariadb:lts" \
+            --output-env "$RESOLVED_FILE"
+
+          # shellcheck disable=SC1090
+          source "$RESOLVED_FILE"
+
+          REPO_LOWER=$(echo "$REPO_SLUG" | tr '[:upper:]' '[:lower:]')
+          IMAGE_EXISTS="false"
+          if docker buildx imagetools inspect "ghcr.io/${REPO_LOWER}:${TARGET_TAG}" >/dev/null 2>&1; then
+            IMAGE_EXISTS="true"
+          fi
+
+          SHOULD_BUILD="false"
+          if [ "$EVENT_NAME" = "push" ] || [ "$FORCE_REBUILD" = "true" ] || [ -n "$INPUT_TAG" ]; then
+            SHOULD_BUILD="true"
+          elif [ "$TARGET_TAG" != "$CUR_MOODLE" ] || [ "$RESOLVED_PHP_VERSION" != "$CUR_PHP" ] || [ "$IMAGE_EXISTS" = "false" ]; then
+            SHOULD_BUILD="true"
+          fi
+
+          REPO_SYNC_NEEDED="false"
+          if [ "$IS_LATEST" = "true" ] && { [ "$TARGET_TAG" != "$CUR_MOODLE" ] || [ "$RESOLVED_PHP_VERSION" != "$CUR_PHP" ]; }; then
+            REPO_SYNC_NEEDED="true"
+          fi
+
+          echo "Upstream latest : ${LATEST_TAG}"
+          echo "Target tag      : ${TARGET_TAG} (is_latest=${IS_LATEST}, exists_in_ghcr=${IMAGE_EXISTS})"
+          echo "Current defaults: MOODLE=${CUR_MOODLE}, PHP=${CUR_PHP}"
+          echo "Resolved target : PHP=${RESOLVED_PHP_VERSION}, MariaDB>=${TARGET_MIN_MARIADB}"
+          echo "Should build    : ${SHOULD_BUILD}"
+
+          {
+            echo "should_build=${SHOULD_BUILD}"
+            echo "target_tag=${TARGET_TAG}"
+            echo "major_minor=${MAJOR_MINOR}"
+            echo "is_latest=${IS_LATEST}"
+            echo "php_version=${RESOLVED_PHP_VERSION}"
+            echo "min_mariadb=${TARGET_MIN_MARIADB}"
+            echo "requires_moodle=${TARGET_REQUIRES_MOODLE}"
+            echo "has_public_dir=${TARGET_HAS_PUBLIC_DIR}"
+            echo "extensions=${TARGET_EXTENSIONS}"
+            echo "repo_sync_needed=${REPO_SYNC_NEEDED}"
+          } >> "$GITHUB_OUTPUT"
+
+  smoke-test:
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build amd64 test image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: moodle-ci-smoke:test
+          build-args: |
+            MOODLE_VERSION=${{ needs.check.outputs.target_tag }}
+            PHP_VERSION=${{ needs.check.outputs.php_version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: End-to-end boot, MariaDB install, and Moodle checks.php verification
+        env:
+          TARGET_TAG: ${{ needs.check.outputs.target_tag }}
+          EXPECTED_PHP: ${{ needs.check.outputs.php_version }}
+        run: |
+          set -euo pipefail
+          trap 'docker rm -f smoke-moodle smoke-db >/dev/null 2>&1 || true; docker network rm smoke-net >/dev/null 2>&1 || true' EXIT
+
+          docker run --rm moodle-ci-smoke:test php -v
+          docker run --rm moodle-ci-smoke:test apache2ctl -t
+
+          # Verify expected PHP major.minor is active
+          docker run --rm -e EXPECTED_PHP="$EXPECTED_PHP" moodle-ci-smoke:test \
+            php -r 'exit(str_starts_with(PHP_VERSION, getenv("EXPECTED_PHP") . ".") ? 0 : 1);'
+
+          docker network create smoke-net
+          docker run -d --name smoke-db --network smoke-net \
+            -e MARIADB_DATABASE=moodle \
+            -e MARIADB_USER=moodle \
+            -e MARIADB_PASSWORD=smoke_db_pass \
+            -e MARIADB_ROOT_PASSWORD=smoke_root_pass \
+            mariadb:lts \
+            --character-set-server=utf8mb4 \
+            --collation-server=utf8mb4_unicode_ci
+
+          docker run -d --name smoke-moodle --network smoke-net \
+            -e MOODLE_VERSION="$TARGET_TAG" \
+            -e MOODLE_WWWROOT="http://localhost" \
+            -e MOODLE_ADMIN_USER="admin" \
+            -e MOODLE_ADMIN_PASS="SmokeTest@12345" \
+            -e MOODLE_ADMIN_EMAIL="admin@example.com" \
+            -e MOODLE_DB_HOST="smoke-db" \
+            -e MOODLE_DB_PORT="3306" \
+            -e MOODLE_DB_NAME="moodle" \
+            -e MOODLE_DB_USER="moodle" \
+            -e MOODLE_DB_PASS="smoke_db_pass" \
+            moodle-ci-smoke:test
+
+          SMOKE_OK=false
+          for i in $(seq 1 60); do
+            if docker exec smoke-moodle bash -c 'curl -sS --max-time 2 -H "Host: localhost" -o /dev/null http://127.0.0.1/login/index.php && php /var/www/html/admin/cli/upgrade.php --is-pending >/dev/null' 2>/dev/null; then
+              echo "Smoke instance booted cleanly after $((i * 3))s"
+              SMOKE_OK=true
+              break
+            fi
+            if ! docker ps --format '{{.Names}}' | grep -qx 'smoke-moodle'; then
+              echo "ERROR: smoke-moodle exited unexpectedly:"
+              docker logs smoke-moodle || true
+              exit 1
+            fi
+            sleep 3
+          done
+          if [ "$SMOKE_OK" != "true" ]; then
+            echo "ERROR: smoke-moodle timed out before becoming ready:"
+            docker logs smoke-moodle || true
+            exit 1
+          fi
+
+          docker exec -u www-data smoke-moodle php /var/www/html/admin/cli/checks.php
+          HTTP_CODE=$(docker exec smoke-moodle curl -s -o /dev/null -w '%{http_code}' -H "Host: localhost" http://127.0.0.1/login/index.php)
+          echo "HTTP /login/index.php -> ${HTTP_CODE}"
+          [ "$HTTP_CODE" = "200" ]
+
+  publish:
+    needs: [check, smoke-test]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute image tags
+        id: tags
+        env:
+          REPO_SLUG: ${{ github.repository }}
+          TARGET_TAG: ${{ needs.check.outputs.target_tag }}
+          MAJOR_MINOR: ${{ needs.check.outputs.major_minor }}
+          IS_LATEST: ${{ needs.check.outputs.is_latest }}
+        run: |
+          set -euo pipefail
+          REPO_LOWER=$(echo "$REPO_SLUG" | tr '[:upper:]' '[:lower:]')
+          IMAGE_BASE="ghcr.io/${REPO_LOWER}"
+          TAGS="${IMAGE_BASE}:${TARGET_TAG}"
+          if [ "$IS_LATEST" = "true" ]; then
+            TAGS="${TAGS},${IMAGE_BASE}:${MAJOR_MINOR},${IMAGE_BASE}:latest"
+          fi
+          echo "image_base=${IMAGE_BASE}" >> "$GITHUB_OUTPUT"
+          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push multi-arch image (linux/amd64, linux/arm64)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: false
+          sbom: false
+          tags: ${{ steps.tags.outputs.tags }}
+          build-args: |
+            MOODLE_VERSION=${{ needs.check.outputs.target_tag }}
+            PHP_VERSION=${{ needs.check.outputs.php_version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Sync repo defaults when upstream Moodle version or PHP version changes
+        if: needs.check.outputs.repo_sync_needed == 'true'
+        env:
+          TARGET_TAG: ${{ needs.check.outputs.target_tag }}
+          PHP_VER: ${{ needs.check.outputs.php_version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, pathlib, re
+
+          target_tag = os.environ["TARGET_TAG"]
+          php_ver = os.environ["PHP_VER"]
+
+          df = pathlib.Path("Dockerfile")
+          df_txt = df.read_text()
+          df_txt = re.sub(r"^ARG PHP_VERSION=.*$", f"ARG PHP_VERSION={php_ver}", df_txt, flags=re.M)
+          df_txt = re.sub(r"^ARG MOODLE_VERSION=.*$", f"ARG MOODLE_VERSION={target_tag}", df_txt, flags=re.M)
+          df.write_text(df_txt)
+
+          env_ex = pathlib.Path(".env.example")
+          env_txt = env_ex.read_text()
+          env_txt = re.sub(r"^PHP_VERSION=.*$", f"PHP_VERSION={php_ver}", env_txt, flags=re.M)
+          env_txt = re.sub(r"^MOODLE_VERSION=.*$", f"MOODLE_VERSION={target_tag}", env_txt, flags=re.M)
+          env_ex.write_text(env_txt)
+
+          comp = pathlib.Path("compose.yaml")
+          comp_txt = comp.read_text()
+          comp_txt = re.sub(r"\$\{PHP_VERSION:-[^}]+\}", f"${{PHP_VERSION:-{php_ver}}}", comp_txt)
+          comp_txt = re.sub(r"\$\{MOODLE_VERSION:-[^}]+\}", f"${{MOODLE_VERSION:-{target_tag}}}", comp_txt)
+          comp.write_text(comp_txt)
+          PY
+
+          if ! git diff --quiet; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add Dockerfile .env.example compose.yaml
+            git commit -m "chore: update Moodle ${TARGET_TAG} (PHP ${PHP_VER}) [skip ci]"
+            git pull --rebase origin main
+            git push origin main
+          fi
+
+      - name: Publish GitHub Release for Moodle version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_TAG: ${{ needs.check.outputs.target_tag }}
+          MAJOR_MINOR: ${{ needs.check.outputs.major_minor }}
+          PHP_VER: ${{ needs.check.outputs.php_version }}
+          MIN_MARIADB: ${{ needs.check.outputs.min_mariadb }}
+          REQUIRES_MOODLE: ${{ needs.check.outputs.requires_moodle }}
+          EXTENSIONS: ${{ needs.check.outputs.extensions }}
+          IMAGE_BASE: ${{ steps.tags.outputs.image_base }}
+          IS_LATEST: ${{ needs.check.outputs.is_latest }}
+        run: |
+          set -euo pipefail
+          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+          python3 - <<'PY' > "$NOTES_FILE"
+          import os
+          tag = os.environ["TARGET_TAG"]
+          mm = os.environ["MAJOR_MINOR"]
+          php_ver = os.environ["PHP_VER"]
+          min_db = os.environ["MIN_MARIADB"]
+          req = os.environ["REQUIRES_MOODLE"] or "none"
+          exts = os.environ["EXTENSIONS"]
+          img = os.environ["IMAGE_BASE"]
+          lines = [
+              f"Automated multi-arch build (`linux/amd64`, `linux/arm64`) for Moodle **{tag}**.",
+              "",
+              "### Resolved Requirements",
+              f"- **Moodle Release:** `{tag}` (matrix `{mm}`, upgrade hop min: `{req}`)",
+              f"- **PHP Base Image:** `php:{php_ver}-apache`",
+              f"- **Minimum MariaDB:** `>= {min_db}`",
+              f"- **PHP Extensions:** `{exts}`",
+              "",
+              "### Pull Command",
+              "```bash",
+              f"docker pull {img}:{tag}",
+              "```",
+          ]
+          print("\n".join(lines))
+          PY
+
+          if gh release view "$TARGET_TAG" >/dev/null 2>&1; then
+            gh release edit "$TARGET_TAG" --notes-file "$NOTES_FILE"
+          else
+            LATEST_FLAG="--latest=false"
+            if [ "$IS_LATEST" = "true" ]; then
+              LATEST_FLAG="--latest"
+            fi
+            gh release create "$TARGET_TAG" \
+              --title "Moodle ${TARGET_TAG} (PHP ${PHP_VER})" \
+              --notes-file "$NOTES_FILE" \
+              "$LATEST_FLAG"
+          fi

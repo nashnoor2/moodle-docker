@@ -3,10 +3,11 @@ set -euo pipefail
 
 # Softaculous-style Auto-Adapting Moodle Updater
 # Usage:
-#   ./update-moodle.sh                  -> auto-fetch latest stable release, adapt PHP/DB/exts, backup DB, build & upgrade
+#   ./update-moodle.sh                  -> auto-fetch latest stable release, pull GHCR (or build locally), backup DB & upgrade
 #   ./update-moodle.sh v5.3.2           -> adapt & upgrade to a specific Moodle GitHub tag
+#   ./update-moodle.sh --build          -> force local Docker build instead of pulling prebuilt GHCR image
 #   ./update-moodle.sh --check          -> dry-run: inspect target tag & print resolved PHP/DB/extension changes
-#   ./update-moodle.sh --if-available   -> ideal for cron: exit cleanly if already running latest stable version
+#   ./update-moodle.sh --if-available   -> ideal for cron: exit cleanly if already running latest release & digest
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
@@ -46,6 +47,7 @@ cleanup() {
 
 CHECK_ONLY=false
 IF_AVAILABLE=false
+FORCE_BUILD=false
 TARGET_VERSION=""
 
 for arg in "$@"; do
@@ -56,8 +58,11 @@ for arg in "$@"; do
         --if-available)
             IF_AVAILABLE=true
             ;;
+        --build)
+            FORCE_BUILD=true
+            ;;
         -h|--help)
-            sed -n '4,10p' "$0"
+            sed -n '4,11p' "$0"
             exit 0
             ;;
         *)
@@ -74,6 +79,7 @@ RESOLVED_ENV="$(mktemp "${TMPDIR:-/tmp}/moodle-resolved.XXXXXX")"
 trap cleanup EXIT
 
 CURRENT_VERSION=$(get_env_val "MOODLE_VERSION")
+CURRENT_IMAGE=$(get_env_val "MOODLE_IMAGE" "ghcr.io/nashnoor2/moodle-docker")
 CURRENT_PHP=$(get_env_val "PHP_VERSION" "8.4")
 CURRENT_MARIADB_IMAGE=$(get_env_val "MARIADB_IMAGE" "mariadb:lts")
 DB_NAME=$(get_env_val "MOODLE_DB_NAME" "moodle")
@@ -93,8 +99,13 @@ if [ -z "$TARGET_VERSION" ]; then
 fi
 
 if [ "$IF_AVAILABLE" = "true" ] && [ "$CURRENT_VERSION" = "$TARGET_VERSION" ]; then
-    echo "Already running latest stable Moodle (${CURRENT_VERSION}); nothing to do."
-    exit 0
+    LOCAL_DIGEST=$(docker inspect --format '{{index .RepoDigests 0}}' "${CURRENT_IMAGE}:${TARGET_VERSION}" 2>/dev/null | cut -d'@' -f2 || true)
+    REMOTE_DIGEST=$(docker buildx imagetools inspect "${CURRENT_IMAGE}:${TARGET_VERSION}" --format '{{.Manifest.Digest}}' 2>/dev/null || true)
+    if [ -z "$REMOTE_DIGEST" ] || [ "$LOCAL_DIGEST" = "$REMOTE_DIGEST" ]; then
+        echo "Already running latest Moodle (${CURRENT_VERSION}); nothing to do."
+        exit 0
+    fi
+    echo "Newer GHCR digest detected for ${CURRENT_IMAGE}:${TARGET_VERSION} (${REMOTE_DIGEST}); updating..."
 fi
 
 # Verify tag exists on GitHub
@@ -170,21 +181,35 @@ if [ "$NEED_DB_PULL" = "true" ] || [ "$CURRENT_MARIADB_IMAGE" != "$RESOLVED_MARI
     upsert_env_val "MARIADB_IMAGE" "$RESOLVED_MARIADB_IMAGE"
 fi
 
-# Build new Moodle image BEFORE updating .env so failed builds never corrupt active state
-echo "Building custom-moodle:${TARGET_VERSION} on php:${RESOLVED_PHP_VERSION}-apache..."
-MOODLE_VERSION="$TARGET_VERSION" \
-PHP_VERSION="$RESOLVED_PHP_VERSION" \
-docker compose build --pull \
-    --build-arg MOODLE_VERSION="$TARGET_VERSION" \
-    --build-arg PHP_VERSION="$RESOLVED_PHP_VERSION" \
-    moodle
+# Pull prebuilt multi-arch GHCR image when available, falling back to local build
+IMAGE_READY=false
+if [ "$FORCE_BUILD" != "true" ]; then
+    echo "Checking prebuilt image ${CURRENT_IMAGE}:${TARGET_VERSION}..."
+    if MOODLE_IMAGE="$CURRENT_IMAGE" MOODLE_VERSION="$TARGET_VERSION" docker compose pull moodle; then
+        IMAGE_READY=true
+    else
+        echo "Prebuilt image not yet in registry; falling back to local Docker build..."
+    fi
+fi
 
-# Commit resolved versions to .env only after build succeeds
+if [ "$IMAGE_READY" != "true" ]; then
+    echo "Building ${CURRENT_IMAGE}:${TARGET_VERSION} on php:${RESOLVED_PHP_VERSION}-apache..."
+    MOODLE_IMAGE="$CURRENT_IMAGE" \
+    MOODLE_VERSION="$TARGET_VERSION" \
+    PHP_VERSION="$RESOLVED_PHP_VERSION" \
+    docker compose build --pull \
+        --build-arg MOODLE_VERSION="$TARGET_VERSION" \
+        --build-arg PHP_VERSION="$RESOLVED_PHP_VERSION" \
+        moodle
+fi
+
+# Commit resolved versions to .env only after image pull/build succeeds
+upsert_env_val "MOODLE_IMAGE" "$CURRENT_IMAGE"
 upsert_env_val "MOODLE_VERSION" "$TARGET_VERSION"
 upsert_env_val "PHP_VERSION" "$RESOLVED_PHP_VERSION"
 upsert_env_val "MARIADB_IMAGE" "$RESOLVED_MARIADB_IMAGE"
 
-echo "Deploying custom-moodle:${TARGET_VERSION}..."
+echo "Deploying ${CURRENT_IMAGE}:${TARGET_VERSION}..."
 docker compose up -d
 
 echo "Waiting for Moodle container startup & CLI health checks..."
@@ -200,7 +225,7 @@ done
 docker logs --tail 20 moodle-app
 if [ "$READY" = "true" ]; then
     docker exec -u www-data moodle-app php /var/www/html/admin/cli/checks.php
-    echo "Update complete! Running custom-moodle:${TARGET_VERSION} (PHP ${RESOLVED_PHP_VERSION})."
+    echo "Update complete! Running ${CURRENT_IMAGE}:${TARGET_VERSION} (PHP ${RESOLVED_PHP_VERSION})."
 else
     echo "WARNING: moodle-app did not report clean upgrade state within timeout; inspect 'docker logs moodle-app'."
     exit 1

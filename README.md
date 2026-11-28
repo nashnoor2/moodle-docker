@@ -23,13 +23,25 @@ A production-ready, Softaculous-style Moodle Docker stack where updates inspect 
   - `./config/config.php` → Persistent `config.php` copied into the container at boot
   - `./plugins` → Optional custom plugins synced over Moodle core at boot
 
+## CI/CD & Published Images
+
+GitHub Actions ([`.github/workflows/moodle-ci-cd.yml`](.github/workflows/moodle-ci-cd.yml)) automatically checks upstream Moodle tags every 6 hours (and on pushes to `main`):
+1. Resolves the target release's PHP version, MariaDB requirement, and PHP extensions via `scripts/resolve-requirements.py`.
+2. Builds and runs an end-to-end smoke test (`php`, `apache2ctl -t`, MariaDB boot, and `admin/cli/checks.php`).
+3. Publishes multi-arch images (`linux/amd64`, `linux/arm64`) to **GitHub Container Registry**:
+   - `ghcr.io/nashnoor2/moodle-docker:v5.3.1` (exact Moodle tag)
+   - `ghcr.io/nashnoor2/moodle-docker:5.3` (major.minor)
+   - `ghcr.io/nashnoor2/moodle-docker:latest`
+4. Updates repository version defaults (`[skip ci]`) and publishes a GitHub Release when a new Moodle version drops.
+
 ## Usage
 
 ```bash
 ./update-moodle.sh --check          # Preview latest release & resolved PHP/DB/extension requirements
-./update-moodle.sh                  # Auto-fetch latest stable release, adapt requirements, backup DB & upgrade
+./update-moodle.sh                  # Pull prebuilt GHCR image (or build locally), backup DB & upgrade
 ./update-moodle.sh v5.3.2           # Adapt & upgrade to a specific Moodle tag
-./update-moodle.sh --if-available   # Safe for cron: only builds/upgrades when a newer release exists
+./update-moodle.sh --build          # Force local Docker build instead of pulling GHCR
+./update-moodle.sh --if-available   # Safe for cron: only updates when a new release or digest exists
 ```
 
 ## Quick Start
@@ -38,7 +50,7 @@ A production-ready, Softaculous-style Moodle Docker stack where updates inspect 
 cp .env.example .env
 # Edit .env and set strong passwords for MOODLE_ADMIN_PASS, MOODLE_DB_PASS, and MOODLE_DB_ROOT_PASS
 chmod 600 .env
-docker compose up -d --build
+docker compose up -d
 ```
 
 ### Optional Automatic Updates via Cron
