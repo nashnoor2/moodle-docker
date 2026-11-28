@@ -235,6 +235,7 @@ jobs:
             exit 1
           fi
 
+          docker exec -u www-data smoke-moodle php /var/www/html/admin/cli/cron.php --keep-alive=0
           docker exec -u www-data smoke-moodle php /var/www/html/admin/cli/checks.php
           HTTP_CODE=$(docker exec smoke-moodle curl -s -o /dev/null -w '%{http_code}' -H "Host: localhost" http://127.0.0.1/login/index.php)
           echo "HTTP /login/index.php -> ${HTTP_CODE}"
