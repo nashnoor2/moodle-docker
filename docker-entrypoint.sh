@@ -58,6 +58,11 @@ inject_proxy_and_router_flags() {
     fi
 }
 
+# Allow one-off diagnostic/CLI invocations (`docker run <image> php -v`, `apache2ctl -t`, etc.) without waiting for MariaDB
+if [ "${MOODLE_CRON_MODE:-false}" != "true" ] && [ "${1:-}" != "apache2-foreground" ] && [ "${1:-}" != "apache2" ]; then
+    exec "$@"
+fi
+
 mkdir -p "${DATAROOT}" /var/www/config
 chown -R www-data:www-data "${DATAROOT}" /var/www/config
 
