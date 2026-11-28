@@ -323,8 +323,8 @@ jobs:
 
           comp = pathlib.Path("compose.yaml")
           comp_txt = comp.read_text()
-          comp_txt = re.sub(r"\$\{PHP_VERSION:-[^}]+\}", f"${{PHP_VERSION:-{php_ver}}}", comp_txt)
-          comp_txt = re.sub(r"\$\{MOODLE_VERSION:-[^}]+\}", f"${{MOODLE_VERSION:-{target_tag}}}", comp_txt)
+          comp_txt = re.sub(r"\$\{PHP_VERSION:-[^}]+\}", "$" + "{" + f"PHP_VERSION:-{php_ver}" + "}", comp_txt)
+          comp_txt = re.sub(r"\$\{MOODLE_VERSION:-[^}]+\}", "$" + "{" + f"MOODLE_VERSION:-{target_tag}" + "}", comp_txt)
           comp.write_text(comp_txt)
           PY
 
