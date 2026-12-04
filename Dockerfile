@@ -22,7 +22,7 @@ COPY scripts/apply-moodle-reqs.php /usr/local/bin/apply-moodle-reqs.php
 RUN rm -f /etc/apache2/conf-enabled/docker-php.conf \
     && chmod +x /usr/local/bin/apply-moodle-reqs.php
 
-ARG MOODLE_VERSION=v5.3.1
+ARG MOODLE_VERSION=v5.3.2
 ENV MOODLE_VERSION=${MOODLE_VERSION}
 
 LABEL org.opencontainers.image.title="Custom Upgradable Moodle" \

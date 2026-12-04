@@ -34,8 +34,8 @@ services:
       dockerfile: Dockerfile
       args:
         PHP_VERSION: ${PHP_VERSION:-8.4}
-        MOODLE_VERSION: ${MOODLE_VERSION:-v5.3.1}
-    image: ${MOODLE_IMAGE:-ghcr.io/nashnoor2/moodle-docker}:${MOODLE_IMAGE_TAG:-${MOODLE_VERSION:-v5.3.1}}
+        MOODLE_VERSION: ${MOODLE_VERSION:-v5.3.2}
+    image: ${MOODLE_IMAGE:-ghcr.io/nashnoor2/moodle-docker}:${MOODLE_IMAGE_TAG:-${MOODLE_VERSION:-v5.3.2}}
     container_name: moodle-app
     restart: unless-stopped
     depends_on:
@@ -70,7 +70,7 @@ services:
         max-file: "3"
 
   moodle-cron:
-    image: ${MOODLE_IMAGE:-ghcr.io/nashnoor2/moodle-docker}:${MOODLE_IMAGE_TAG:-${MOODLE_VERSION:-v5.3.1}}
+    image: ${MOODLE_IMAGE:-ghcr.io/nashnoor2/moodle-docker}:${MOODLE_IMAGE_TAG:-${MOODLE_VERSION:-v5.3.2}}
     container_name: moodle-cron
     restart: unless-stopped
     depends_on:
